@@ -1,0 +1,425 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="utf-8">
+    <title>Universal 8K/4K WebVR Player</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+
+    <!-- 核心依赖 -->
+    <script src="https://aframe.io/releases/1.5.0/aframe.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/hls.js@latest"></script>
+
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #000; font-family: sans-serif; color: #fff; }
+        .hidden { display: none !important; }
+
+        /* 欢迎/模式选择屏幕 */
+        #mode-screen {
+            position: absolute; top: 0; left: 0; width: 100%; height: 100%; z-index: 9999;
+            background: rgba(0, 0, 0, 0.92); display: flex; justify-content: center;
+            align-items: center; flex-direction: column; text-align: center; padding: 24px; box-sizing: border-box;
+        }
+        #mode-screen h1 { margin: 0; font-size: 38px; letter-spacing: 1px; }
+        #mode-screen p { margin: 16px 0 28px; opacity: 0.85; max-width: 720px; line-height: 1.6; }
+
+        .entry-buttons { display: flex; gap: 14px; flex-wrap: wrap; justify-content: center; }
+        .entry-btn {
+            padding: 14px 28px; font-size: 16px; border-radius: 10px; cursor: pointer;
+            border: 1px solid rgba(255, 255, 255, 0.35); background: rgba(255, 255, 255, 0.12); color: #fff;
+        }
+        .entry-btn:hover { background: rgba(255, 255, 255, 0.2); }
+
+        /* 顶部状态栏 */
+        #top-ui {
+            position: absolute; top: 20px; left: 20px; right: 20px; z-index: 5000;
+            display: none; justify-content: space-between; align-items: center; gap: 12px;
+            background: rgba(0, 0, 0, 0.6); border: 1px solid rgba(255, 255, 255, 0.2);
+            border-radius: 10px; padding: 10px; box-sizing: border-box;
+        }
+        #mode-text { font-size: 13px; color: #ddd; }
+        #current-video { margin-left: 10px; color: #74e5ff; font-size: 13px; }
+        #top-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+
+        .small-btn {
+            padding: 8px 12px; font-size: 13px; border-radius: 8px; cursor: pointer;
+            border: 1px solid rgba(255, 255, 255, 0.3); background: rgba(255, 255, 255, 0.1); color: #fff;
+        }
+        .small-btn:hover { background: rgba(255, 255, 255, 0.2); }
+
+        /* 视频列表面板 */
+        #video-list-panel {
+            position: absolute; left: 20px; top: 84px; z-index: 5000;
+            width: min(280px, calc(100% - 40px)); max-height: calc(100vh - 220px);
+            overflow: auto; display: none; background: rgba(0, 0, 0, 0.62);
+            border: 1px solid rgba(255, 255, 255, 0.2); border-radius: 10px; padding: 12px; box-sizing: border-box;
+        }
+        #video-list-title { font-size: 12px; color: #bbb; margin-bottom: 8px; }
+        .video-item {
+            display: block; width: 100%; margin: 6px 0; padding: 10px; border-radius: 7px;
+            border: 1px solid rgba(255, 255, 255, 0.25); background: rgba(255, 255, 255, 0.08);
+            color: #fff; text-align: left; cursor: pointer;
+        }
+        .video-item:hover { background: rgba(255, 255, 255, 0.18); }
+        .video-item.active { border-color: rgba(0, 195, 255, 0.9); background: rgba(0, 195, 255, 0.2); }
+
+        /* 底部控制条 */
+        #video-controls {
+            position: absolute; left: 20px; right: 20px; bottom: 20px; z-index: 5000;
+            display: none; background: rgba(0, 0, 0, 0.65); border: 1px solid rgba(255, 255, 255, 0.2);
+            border-radius: 10px; padding: 10px; box-sizing: border-box;
+        }
+        #video-control-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
+        #seek-bar { width: 100%; margin: 0; cursor: pointer; }
+        #time-label { font-size: 12px; color: #bbb; }
+
+        #show-controls { position: absolute; left: 20px; bottom: 20px; z-index: 5000; display: none; }
+
+        @media (max-width: 720px) {
+            #top-ui { flex-direction: column; align-items: flex-start; }
+            #video-list-panel { top: 128px; }
+        }
+    </style>
+
+    <script>
+        /**
+         * 资源配置（脱敏版）
+         * 请根据实际部署路径修改以下配置
+         */
+        const VIDEO_SOURCES = [
+            { id: 'demo1', title: '示例视频 1 (4K/8K)', path: 'public/video/example1/index.m3u8' },
+            { id: 'demo2', title: '示例视频 2', path: 'public/video/example2/index.m3u8' }
+        ];
+        const PHOTO_SOURCE = 'public/image/your_pano_image.jpg';
+
+        const state = {
+            mode: null,
+            currentVideoId: null,
+            controlsVisible: true,
+            resolutionLevels: [],
+            selectedResolution: -1
+        };
+
+        /**
+         * HLS 加载组件
+         */
+        AFRAME.registerComponent('hls-video', {
+            schema: { src: { type: 'string' } },
+            init: function () {
+                this.videoEl = document.querySelector('#vid');
+                this.hls = null;
+                this.selectedLevel = -1;
+            },
+            update: function (oldData) {
+                if (this.data.src && oldData.src !== this.data.src) {
+                    this.loadHls(this.data.src);
+                }
+            },
+            loadHls: function (src) {
+                var videoEl = this.videoEl;
+                var self = this;
+
+                if (this.hls) {
+                    this.hls.destroy();
+                    this.hls = null;
+                }
+
+                if (Hls.isSupported()) {
+                    this.selectedLevel = -1;
+                    this.emitLevels();
+                    this.hls = new Hls({
+                        debug: false,
+                        enableWorker: true,
+                        lowLatencyMode: true,
+                        capLevelToPlayerSize: true
+                    });
+                    this.hls.loadSource(src);
+                    this.hls.attachMedia(videoEl);
+
+                    this.hls.on(Hls.Events.MANIFEST_PARSED, function () {
+                        var levels = self.getLevels();
+                        if (levels.length > 0) {
+                            self.selectedLevel = self.pickLowestLevel(levels);
+                            self.hls.currentLevel = self.selectedLevel;
+                        }
+                        self.emitLevels();
+                        videoEl.addEventListener('loadedmetadata', function () {
+                            safePlay(videoEl);
+                        }, { once: true });
+                    });
+
+                    this.hls.on(Hls.Events.ERROR, function (event, data) {
+                        if (data.fatal) {
+                            if (data.details === Hls.ErrorDetails.BUFFER_APPEND_ERROR) {
+                                var allLevels = self.getLevels();
+                                if (allLevels.length > 0) {
+                                    self.selectedLevel = self.pickNextLowerLevel(self.selectedLevel, allLevels);
+                                    self.hls.currentLevel = self.selectedLevel;
+                                    self.emitLevels();
+                                }
+                                self.hls.recoverMediaError();
+                                return;
+                            }
+                            data.type === Hls.ErrorTypes.NETWORK_ERROR ? self.hls.startLoad() : self.hls.recoverMediaError();
+                        }
+                    });
+                } else if (videoEl.canPlayType('application/vnd.apple.mpegurl')) {
+                    this.selectedLevel = -1;
+                    this.emitLevels();
+                    videoEl.src = src;
+                    videoEl.addEventListener('loadedmetadata', function () { safePlay(videoEl); }, { once: true });
+                }
+            },
+            getLevels: function () {
+                if (!this.hls || !Array.isArray(this.hls.levels)) return [];
+                return this.hls.levels.map((level, index) => ({
+                    index: index,
+                    width: level.width || 0,
+                    height: level.height || 0,
+                    bitrate: level.bitrate || 0
+                }));
+            },
+            setLevel: function (levelIndex) {
+                if (!this.hls) return false;
+                this.selectedLevel = levelIndex;
+                this.hls.currentLevel = levelIndex;
+                this.emitLevels();
+                return true;
+            },
+            pickLowestLevel: function (levels) {
+                if (!levels.length) return -1;
+                return levels.slice().sort((a, b) => (a.bitrate - b.bitrate) || (a.width * a.height - b.width * b.height))[0].index;
+            },
+            pickNextLowerLevel: function (currentIndex, levels) {
+                const sorted = levels.slice().sort((a, b) => (a.bitrate - b.bitrate));
+                const pos = sorted.findIndex(l => l.index === currentIndex);
+                return pos <= 0 ? sorted[0].index : sorted[pos - 1].index;
+            },
+            emitLevels: function () {
+                document.dispatchEvent(new CustomEvent('hls-levels-ready', {
+                    detail: { levels: this.getLevels(), selectedLevel: this.selectedLevel }
+                }));
+            },
+            remove: function () { if (this.hls) this.hls.destroy(); }
+        });
+
+        function safePlay(videoEl) {
+            const p = videoEl.play();
+            if (p && p.catch) p.catch(() => { videoEl.muted = true; videoEl.play(); });
+        }
+
+        function $(id) { return document.getElementById(id); }
+
+        function initUI() {
+            renderVideoList();
+            bindUIEvents();
+            bindVideoEvents();
+            bindResolutionEvents();
+            bindKeyboardShortcuts();
+            showEntry();
+        }
+
+        function bindUIEvents() {
+            $('choose-video').onclick = () => switchMode('video');
+            $('choose-photo').onclick = () => switchMode('photo');
+            $('btn-video-mode').onclick = () => switchMode('video');
+            $('btn-photo-mode').onclick = () => switchMode('photo');
+            $('btn-home').onclick = () => showEntry();
+            $('btn-play-pause').onclick = togglePlayPause;
+            $('btn-backward').onclick = () => seekBy(-10);
+            $('btn-forward').onclick = () => seekBy(10);
+            $('btn-resolution').onclick = cycleResolution;
+            $('btn-hide-controls').onclick = () => setControlsVisible(false);
+            $('show-controls').onclick = () => setControlsVisible(true);
+            $('seek-bar').oninput = function() {
+                const v = $('vid');
+                if (isFinite(v.duration)) v.currentTime = v.duration * (this.value / 1000);
+            };
+        }
+
+        function bindVideoEvents() {
+            const v = $('vid');
+            ['timeupdate', 'durationchange', 'loadedmetadata'].forEach(e => v.addEventListener(e, updateProgressUI));
+            ['play', 'pause', 'ended'].forEach(e => v.addEventListener(e, updatePlayPauseButton));
+        }
+
+        function bindResolutionEvents() {
+            document.addEventListener('hls-levels-ready', e => {
+                state.resolutionLevels = e.detail.levels || [];
+                state.selectedResolution = e.detail.selectedLevel;
+                updateResolutionButton();
+            });
+        }
+
+        function switchMode(mode) {
+            state.mode = mode;
+            $('mode-screen').classList.add('hidden');
+            $('top-ui').style.display = 'flex';
+
+            if (mode === 'video') {
+                $('mode-text').textContent = '模式：全景视频';
+                $('video-list-panel').style.display = 'block';
+                $('video-sky').setAttribute('visible', 'true');
+                $('image-sky').setAttribute('visible', 'false');
+                if (!state.currentVideoId && VIDEO_SOURCES.length > 0) loadVideo(VIDEO_SOURCES[0].id);
+                setControlsVisible(true);
+            } else {
+                $('mode-text').textContent = '模式：全景照片';
+                $('current-video').textContent = '';
+                $('video-list-panel').style.display = 'none';
+                $('video-sky').setAttribute('visible', 'false');
+                $('image-sky').setAttribute('visible', 'true');
+                $('image-sky').setAttribute('src', PHOTO_SOURCE);
+                $('vid').pause();
+                setControlsVisible(false);
+            }
+        }
+
+        function renderVideoList() {
+            const box = $('video-list');
+            box.innerHTML = '';
+            VIDEO_SOURCES.forEach(item => {
+                const btn = document.createElement('button');
+                btn.className = 'video-item';
+                btn.textContent = item.title;
+                btn.onclick = () => loadVideo(item.id);
+                btn.setAttribute('data-id', item.id);
+                box.appendChild(btn);
+            });
+        }
+
+        function loadVideo(videoId) {
+            const target = VIDEO_SOURCES.find(i => i.id === videoId);
+            if (!target) return;
+            state.currentVideoId = target.id;
+            $('current-video').textContent = '当前视频：' + target.title;
+            $('video-sky').setAttribute('hls-video', 'src: ' + target.path);
+            document.querySelectorAll('.video-item').forEach(b => b.classList.toggle('active', b.dataset.id === videoId));
+        }
+
+        function togglePlayPause() {
+            const v = $('vid');
+            v.paused ? safePlay(v) : v.pause();
+        }
+
+        function seekBy(delta) {
+            const v = $('vid');
+            v.currentTime = Math.max(0, Math.min(v.duration || 0, v.currentTime + delta));
+        }
+
+        function cycleResolution() {
+            const comp = $('video-sky').components['hls-video'];
+            if (!comp || state.resolutionLevels.length <= 1) return;
+            const options = [-1, ...state.resolutionLevels.map(l => l.index)];
+            const next = options[(options.indexOf(state.selectedResolution) + 1) % options.length];
+            if (comp.setLevel(next)) state.selectedResolution = next;
+            updateResolutionButton();
+        }
+
+        function formatResolutionLabel(level) {
+            if (!level) return '自动';
+            const w = level.width, h = level.height;
+            if (w >= 7680) return '8K';
+            if (w >= 3840) return '4K';
+            if (h >= 1080) return '1080p';
+            return h > 0 ? h + 'p' : '高清';
+        }
+
+        function updateResolutionButton() {
+            const btn = $('btn-resolution');
+            if (state.mode !== 'video') return;
+            const level = state.resolutionLevels.find(l => l.index === state.selectedResolution);
+            btn.textContent = '分辨率: ' + (state.resolutionLevels.length <= 1 ? '单一' : formatResolutionLabel(level));
+        }
+
+        function setControlsVisible(visible) {
+            state.controlsVisible = visible;
+            const isVid = state.mode === 'video';
+            $('video-controls').style.display = (visible && isVid) ? 'block' : 'none';
+            $('show-controls').style.display = (!visible && isVid) ? 'block' : 'none';
+        }
+
+        function updatePlayPauseButton() { $('btn-play-pause').textContent = $('vid').paused ? '播放' : '暂停'; }
+
+        function updateProgressUI() {
+            const v = $('vid'), dur = v.duration || 0, cur = v.currentTime || 0;
+            $('seek-bar').value = dur > 0 ? (cur / dur) * 1000 : 0;
+            $('time-label').textContent = formatTime(cur) + ' / ' + (dur > 0 ? formatTime(dur) : '--:--');
+        }
+
+        function formatTime(s) {
+            const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = Math.floor(s % 60);
+            return (h > 0 ? h.toString().padStart(2, '0') + ':' : '') + m.toString().padStart(2, '0') + ':' + sec.toString().padStart(2, '0');
+        }
+
+        function showEntry() {
+            $('vid').pause();
+            state.mode = null;
+            $('mode-screen').classList.remove('hidden');
+            $('top-ui').style.display = 'none';
+            $('video-list-panel').style.display = 'none';
+            $('video-controls').style.display = 'none';
+            $('video-sky').setAttribute('visible', 'false');
+            $('image-sky').setAttribute('visible', 'false');
+        }
+
+        function bindKeyboardShortcuts() {
+            document.onkeydown = e => {
+                if (state.mode !== 'video' || ['INPUT', 'TEXTAREA'].includes(e.target.tagName)) return;
+                if (e.code === 'Space') { e.preventDefault(); togglePlayPause(); }
+                if (e.code === 'ArrowLeft') seekBy(-10);
+                if (e.code === 'ArrowRight') seekBy(10);
+            };
+        }
+
+        window.onload = initUI;
+    </script>
+</head>
+<body>
+    <div id="mode-screen">
+        <h1>Universal WebVR Player</h1>
+        <p>支持高清全景视频 (HLS) 与亿级像素全景图展示，专为 WebXR 优化的跨平台播放方案。</p>
+        <div class="entry-buttons">
+            <button id="choose-video" class="entry-btn">全景视频模式</button>
+            <button id="choose-photo" class="entry-btn">全景照片模式</button>
+        </div>
+    </div>
+
+    <div id="top-ui">
+        <div><span id="mode-text">模式：未选择</span><span id="current-video"></span></div>
+        <div id="top-actions">
+            <button id="btn-video-mode" class="small-btn">视频模式</button>
+            <button id="btn-photo-mode" class="small-btn">照片模式</button>
+            <button id="btn-home" class="small-btn">主页</button>
+        </div>
+    </div>
+
+    <div id="video-list-panel">
+        <div id="video-list-title">媒体库</div>
+        <div id="video-list"></div>
+    </div>
+
+    <div id="video-controls">
+        <div id="video-control-row">
+            <button id="btn-play-pause" class="small-btn">播放</button>
+            <button id="btn-backward" class="small-btn">-10s</button>
+            <button id="btn-forward" class="small-btn">+10s</button>
+            <button id="btn-resolution" class="small-btn">分辨率</button>
+            <button id="btn-hide-controls" class="small-btn">隐藏控制</button>
+            <span id="time-label">00:00 / --:--</span>
+        </div>
+        <input id="seek-bar" type="range" min="0" max="1000" value="0">
+    </div>
+
+    <button id="show-controls" class="small-btn">显示控制</button>
+
+    <a-scene loading-screen="dotsColor: white; backgroundColor: black" vr-mode-ui="enabled: false">
+        <a-assets timeout="10000">
+            <video id="vid" crossorigin="anonymous" playsinline webkit-playsinline loop style="display:none"></video>
+        </a-assets>
+
+        <a-videosphere id="video-sky" src="#vid" rotation="0 -90 0" visible="false" hls-video></a-videosphere>
+        <a-sky id="image-sky" rotation="0 -90 0" visible="false"></a-sky>
+        <a-entity camera look-controls="reverseMouseDrag: true"></a-entity>
+    </a-scene>
+</body>
+</html>
